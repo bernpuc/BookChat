@@ -250,6 +250,7 @@ public class BookChatSession : IAsyncDisposable
 
     private async Task ReceiveBookAsync(DownloadJob job, FileOffer offer)
     {
+        string? partialPath = null;
         try
         {
             job.State = DownloadJobState.Downloading;
@@ -264,10 +265,16 @@ public class BookChatSession : IAsyncDisposable
                 NotifyJobsChanged();
             });
 
-            await using (var fileStream = new FileStream(localPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true))
+            // Calibre's AutoAdder wakes on create/rename but not on a write finishing, and skips
+            // 0-byte files — so creating the .epub directly can be scanned while still empty and
+            // then never looked at again. Download under an extension it ignores, then rename: the
+            // book only appears once complete, and the rename itself triggers the scan.
+            partialPath = localPath + ".part";
+            await using (var fileStream = new FileStream(partialPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true))
             {
                 await _dccReceiver.ReceiveAsync(offer, fileStream, progress);
             }
+            File.Move(partialPath, localPath);
 
             if (_calibreSettings.AutoImport)
             {
@@ -287,6 +294,7 @@ public class BookChatSession : IAsyncDisposable
             job.State = DownloadJobState.Failed;
             job.ErrorMessage = ex.Message;
             Log($"*** ERROR downloading {offer.FileName}: {ex.Message}");
+            TryDeletePartial(partialPath);
         }
         finally
         {
@@ -294,16 +302,27 @@ public class BookChatSession : IAsyncDisposable
         }
     }
 
+    private void TryDeletePartial(string? partialPath)
+    {
+        if (partialPath == null)
+            return;
+
+        try
+        {
+            File.Delete(partialPath);
+        }
+        catch (Exception ex)
+        {
+            Log($"*** Could not delete partial download {partialPath}: {ex.Message}");
+        }
+    }
+
     /// <summary>
     /// The destination directory on this deployment is Calibre's own "Automatically add to
-    /// library" watch folder, not a generic drop folder — and that AutoAdder silently skips
-    /// reprocessing any exact filename it has seen before, even across restarts and even if an
-    /// earlier attempt under that name failed (see the AutoAdder gotcha in KassandraWiki's
-    /// calibre.md). A same-named book re-downloaded later (retry, or just grabbing it again)
-    /// would otherwise vanish with no error and no import. So every attempt gets a short,
-    /// per-job uniqueifier baked into the filename — cheap to do since Calibre reads the book's
-    /// *embedded* metadata for its library entry, not this on-disk filename, which it deletes
-    /// once consumed anyway.
+    /// library" watch folder, not a generic drop folder. Every attempt gets a short, per-job
+    /// uniqueifier baked into the filename so a re-download can't collide with a file Calibre is
+    /// still importing — cheap to do since Calibre reads the book's *embedded* metadata for its
+    /// library entry, not this on-disk filename, which it deletes once consumed anyway.
     /// </summary>
     private static string BuildDestinationFileName(DownloadJob job, FileOffer offer)
     {
